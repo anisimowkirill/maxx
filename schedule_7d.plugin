@@ -1,0 +1,1209 @@
+import base64
+import math
+import traceback
+import weakref
+from datetime import datetime
+from typing import Any, List
+
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, MenuItemData, MenuItemType, MethodHook
+from client_utils import get_last_fragment, log
+from hook_utils import find_class, get_private_field
+from java import dynamic_proxy, jarray, jclass, jint
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Input, Selector, Switch, Text
+
+_real_jclass = jclass
+_JC = {}
+
+
+def jclass(name):
+    c = _JC.get(name)
+    if c is None:
+        c = _JC[name] = _real_jclass(name)
+    return c
+
+__id__ = "schedule_7d"
+__name__ = "Расписание"
+__description__ = "Расписание уроков 7Д и 8Д и домашние задания. Пункт в боковом меню."
+__author__ = "7D"
+__version__ = "2.12.0"
+__icon__ = "exteraPlugins/1"
+__min_version__ = "12.1.1"
+
+TIMES = {
+    1: ("8:00", "8:40"),
+    2: ("9:00", "9:40"),
+    3: ("10:00", "10:40"),
+    4: ("11:00", "11:40"),
+    5: ("12:00", "12:40"),
+    6: ("12:50", "13:30"),
+    7: ("13:40", "14:20"),
+}
+
+DAYS7 = [
+    ("Понедельник", ["Разговоры о важном", "Музыка", "Изобразительное искусство", "Алгебра", "Труд (технология)", "Русский язык", "Физика"]),
+    ("Вторник", ["Практикум по геометрии", "Геометрия", "История", "Английский язык", "Основы смыслового чтения", "Литература"]),
+    ("Среда", ["Алгебра", "География", "Русский язык", "Вероятность и статистика", "Физическая культура", "Литература", "Английский язык / Информатика"]),
+    ("Четверг", ["История", "Английский язык", "Труд (технология)", "Геометрия", "Русский язык", "Биология", "Мои горизонты"]),
+    ("Пятница", ["Русский язык", "Физическая культура", "История", "Физика", "Алгебра", "География", "Английский язык / Информатика"]),
+]
+DAYS8 = [
+    ("Понедельник", ["Разговоры о важном", "Физическая культура", "История", "Физика", "Русский язык", "География", "Алгебра"]),
+    ("Вторник", ["ОБЗиР", "Литература", "Геометрия", "Вероятность и статистика", "Английский язык", "Химия", "Биология"]),
+    ("Среда", ["Английский язык", "Русский язык", "Информатика", "История", "Алгебра", "Химия", "Основы смыслового чтения"]),
+    ("Четверг", ["Русский язык", "Физика", "Литература", "Английский язык", "Труд (технология)", "Физическая культура", "Мои горизонты"]),
+    ("Пятница", ["Геометрия", "Алгебра", "География", "История", "Биология", "Практикум по геометрии", "Музыка"]),
+]
+CLASSES = ["7Д", "8Д"]
+SCHEDULES = {"7Д": DAYS7, "8Д": DAYS8}
+# у 8Д в понедельник первый урок нулевой: подписи 0..6
+NUM_OFFSET = {"8Д": {0: -1}}
+DAYS = list(DAYS7)
+TAB_NAMES = ["Пн", "Вт", "Ср", "Чт", "Пт"]
+
+MATCH = -1
+WRAP = -2
+
+# Lobster (SIL OFL), урезан до символов "78Д"
+FONT_B64 = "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"
+_FONT = {}
+
+
+def script_font(ctx):
+    if "tf" in _FONT:
+        return _FONT["tf"]
+    Typeface = jclass("android.graphics.Typeface")
+    tf = None
+    try:
+        path = str(ctx.getCacheDir().getAbsolutePath()) + "/schedule7d_script.ttf"
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(FONT_B64))
+        tf = Typeface.createFromFile(path)
+    except Exception:
+        log("[schedule_7d] font error: " + traceback.format_exc())
+        try:
+            tf = Typeface.create("cursive", 0)
+        except Exception:
+            tf = None
+    _FONT["tf"] = tf
+    return tf
+
+
+def current_class():
+    try:
+        i = int(_PLUGIN[0].get_setting("class", 0) or 0)
+    except Exception:
+        i = 0
+    return CLASSES[1 if i == 1 else 0]
+
+
+def apply_class():
+    name = current_class()
+    DAYS[:] = SCHEDULES[name]
+    return name
+
+
+def disp_num(d, n):
+    return n + NUM_OFFSET.get(current_class(), {}).get(d, 0)
+
+
+def hwkey(d, n):
+    # у 7Д ключи остались прежними, чтобы не потерять старое дз
+    return ("hw_%d_%d" if current_class() == "7Д" else "hw8_%d_%d") % (d, n)
+
+
+def to_min(s):
+    h, m = s.split(":")
+    return int(h) * 60 + int(m)
+
+
+# ---------- мелкие помощники для Android-вьюх ----------
+_DENS = []
+_COL = {}
+
+
+def dp(x):
+    if not _DENS:
+        try:
+            _DENS.append(float(jclass("org.telegram.messenger.AndroidUtilities").density))
+        except Exception:
+            _DENS.append(0.0)
+    d = _DENS[0]
+    if d <= 0:
+        return int(jclass("org.telegram.messenger.AndroidUtilities").dp(float(x)))
+    return int(math.ceil(d * x))
+
+
+def color(s):
+    c = _COL.get(s)
+    if c is None:
+        c = _COL[s] = int(jclass("android.graphics.Color").parseColor(s))
+    return c
+
+
+def rounded(fill, radius, stroke=None):
+    g = jclass("android.graphics.drawable.GradientDrawable")()
+    g.setColor(color(fill))
+    g.setCornerRadius(float(dp(radius)))
+    if stroke:
+        g.setStroke(max(1, dp(1)), color(stroke))
+    return g
+
+
+def label(ctx, s, size, col, bold=False):
+    tv = jclass("android.widget.TextView")(ctx)
+    tv.setText(s)
+    tv.setTextSize(1, float(size))
+    tv.setTextColor(color(col))
+    if bold:
+        tv.getPaint().setFakeBoldText(True)
+    return tv
+
+
+def lp(w, h, weight=None, margins=None):
+    LP = jclass("android.widget.LinearLayout$LayoutParams")
+    p = LP(w, h, float(weight)) if weight is not None else LP(w, h)
+    if margins:
+        p.setMargins(dp(margins[0]), dp(margins[1]), dp(margins[2]), dp(margins[3]))
+    return p
+
+
+def box(ctx, vertical=True):
+    b = jclass("android.widget.LinearLayout")(ctx)
+    b.setOrientation(1 if vertical else 0)
+    return b
+
+
+def on_click(cb):
+    base = dynamic_proxy(jclass("android.view.View$OnClickListener"))
+
+    class Listener(base):
+        def onClick(self, view):
+            try:
+                cb()
+            except Exception:
+                log("[schedule_7d] click error: " + traceback.format_exc())
+
+    return Listener()
+
+
+def runnable(cb):
+    base = dynamic_proxy(jclass("java.lang.Runnable"))
+
+    class R(base):
+        def run(self):
+            try:
+                cb()
+            except Exception:
+                log("[schedule_7d] anim error: " + traceback.format_exc())
+
+    return R()
+
+
+def decel():
+    return jclass("android.view.animation.PathInterpolator")(0.2, 0.0, 0.0, 1.0)
+
+
+def pop_in(v):
+    v.setAlpha(0.0)
+    v.setScaleX(0.95)
+    v.setScaleY(0.95)
+    v.animate().alpha(1.0).scaleX(1.0).scaleY(1.0).setDuration(340).setInterpolator(decel()).withLayer().start()
+
+
+def appear(v, i, dx, dy):
+    v.setAlpha(0.0)
+    v.setTranslationX(float(dx))
+    v.setTranslationY(float(dy))
+    v.animate().alpha(1.0).translationX(0.0).translationY(0.0).setStartDelay(i * 30).setDuration(340).setInterpolator(decel()).withLayer().start()
+
+
+# фон карточки, цвет акцента, значок справа
+THEMES = {
+    "Разговоры о важном": ("#E8F0FE", "#4C6EF5", "\U0001F4AC"),
+    "Музыка": ("#FDE8F1", "#D6336C", "\u266a\u266b"),
+    "Изобразительное искусство": ("#FFF0E0", "#F76707", "\U0001F3A8"),
+    "Алгебра": ("#E4ECFF", "#3B5BDB", "2\u00d72"),
+    "Труд (технология)": ("#F4EBE1", "#9C6B3F", "\U0001F528"),
+    "Русский язык": ("#FFE9E9", "#E03131", "\u0410\u0430"),
+    "Физика": ("#E3F4FF", "#1C7ED6", "E=mc\u00b2"),
+    "Практикум по геометрии": ("#E3F6F5", "#0CA6A0", "\U0001F4D0"),
+    "Геометрия": ("#E3F6F5", "#0CA6A0", "\u25b3\u2220"),
+    "История": ("#F6EEDC", "#A47A1E", "\U0001F3DB"),
+    "Английский язык": ("#EAF1FB", "#1864AB", "ABC"),
+    "Основы смыслового чтения": ("#EEF6E6", "#5C940D", "\U0001F4D6"),
+    "Литература": ("#F3E8FF", "#9C36B5", "\U0001F4DA"),
+    "География": ("#E3F7EA", "#2B8A3E", "\U0001F30D"),
+    "Вероятность и статистика": ("#EFEAFF", "#7048E8", "\U0001F3B2"),
+    "Физическая культура": ("#FFF1E0", "#E8590C", "\u26bd"),
+    "Биология": ("#E8F8E0", "#37B24D", "\U0001F9EC"),
+    "Мои горизонты": ("#E3F4FA", "#1098AD", "\U0001F9ED"),
+    "Английский язык / Информатика": ("#E4EEFF", "#3B5BDB", "ABC\U0001F4BB"),
+    "Химия": ("#E6F8F1", "#12B886", "\U0001F9EA"),
+    "ОБЗиР": ("#FFE8E0", "#D9480F", "\U0001F6DF"),
+    "Информатика": ("#E7ECF4", "#495057", "\U0001F4BB"),
+}
+DEFAULT_THEME = ("#EFEFF2", "#6B6B70", "")
+
+G = {"x": 0.0, "y": 0.0, "moved": False, "axis": None}
+_PLUGIN = [None]
+
+PALETTES = [
+    {  # светлая
+        "dark": False,
+        "window_bg": "#F2F7F7FA", "window_stroke": "#1F000000",
+        "title": "#111111", "day": "#5C5C63", "status": "#8A8A90",
+        "pill": "#111111", "sel": (255, 255, 255, 255), "unsel": (107, 107, 112, 255),
+        "name": "#111111", "time": "#6B6B70", "hw": "#3A3A3C",
+        "badge_bg": "#FFFFFF", "badge_text": "#111111", "live_text": "#FFFFFF",
+        "edit_title": "#111111", "edit_sub": "#6B6B70",
+        "et_text": "#111111", "et_hint": "#8A8A90", "et_bg": "#FFFFFF", "et_stroke": "#1F000000",
+        "del_bg": "#E8E8EC", "del_text": "#111111", "ok_bg": "#111111", "ok_text": "#FFFFFF",
+    },
+    {  # тёмная
+        "dark": True,
+        "window_bg": "#F00B0B0D", "window_stroke": "#33FFFFFF",
+        "title": "#FFFFFF", "day": "#B3FFFFFF", "status": "#80FFFFFF",
+        "pill": "#FFFFFF", "sel": (0, 0, 0, 255), "unsel": (255, 255, 255, 153),
+        "name": "#FFFFFF", "time": "#99FFFFFF", "hw": "#B3FFFFFF",
+        "badge_bg": "#26FFFFFF", "badge_text": "#FFFFFF", "live_text": "#000000",
+        "edit_title": "#FFFFFF", "edit_sub": "#99FFFFFF",
+        "et_text": "#FFFFFF", "et_hint": "#66FFFFFF", "et_bg": "#14FFFFFF", "et_stroke": "#33FFFFFF",
+        "del_bg": "#1FFFFFFF", "del_text": "#FFFFFF", "ok_bg": "#FFFFFF", "ok_text": "#000000",
+    },
+]
+
+
+GLASS_PALETTES = [
+    {  # Liquid Glass, светлая: матовое стекло, а не прозрачное
+        "win_top": "#EBF3F5FB", "win_bot": "#E0E4E9F3", "win_stroke": "#99FFFFFF",
+        "track_top": "#2EFFFFFF", "track_bot": "#1AFFFFFF", "track_stroke": "#66FFFFFF",
+        "lens_top": "#D9FFFFFF", "lens_bot": "#59FFFFFF", "lens_stroke": "#99FFFFFF",
+        "lens_rim": "#2E000000", "lens_spec": "#5CFFFFFF",
+        "card_top": "#D9FFFFFF", "card_bot": "#80FFFFFF", "card_stroke": "#66FFFFFF",
+        "live_top": "#F2FFFFFF", "live_bot": "#B3FFFFFF", "live_stroke": "#B3FFFFFF",
+        "badge_bg": "#99FFFFFF", "live_badge_bg": "#1C1C1E", "badge_text": "#111111", "live_text": "#FFFFFF",
+        "deco": "#8A3A3A3C", "sel": (17, 17, 17, 255), "unsel": (90, 90, 95, 255),
+        "title": "#111111", "day": "#48484A", "status": "#6B6B70",
+        "name": "#111111", "time": "#5C5C63", "hw": "#2C2C2E",
+        "edit_title": "#111111", "edit_sub": "#5C5C63",
+        "et_text": "#111111", "et_hint": "#6B6B70", "et_bg": "#B3FFFFFF", "et_stroke": "#FFFFFFFF",
+        "del_bg": "#B3FFFFFF", "del_text": "#111111", "ok_bg": "#1C1C1E", "ok_text": "#FFFFFF",
+    },
+    {  # Liquid Glass, тёмная
+        "win_top": "#E62C2C2E", "win_bot": "#F2101012", "win_stroke": "#40FFFFFF",
+        "track_top": "#1FFFFFFF", "track_bot": "#0AFFFFFF", "track_stroke": "#2EFFFFFF",
+        "lens_top": "#4DFFFFFF", "lens_bot": "#14FFFFFF", "lens_stroke": "#66FFFFFF",
+        "lens_rim": "#59000000", "lens_spec": "#2EFFFFFF",
+        "card_top": "#38FFFFFF", "card_bot": "#14FFFFFF", "card_stroke": "#33FFFFFF",
+        "live_top": "#59FFFFFF", "live_bot": "#26FFFFFF", "live_stroke": "#80FFFFFF",
+        "badge_bg": "#2EFFFFFF", "live_badge_bg": "#FFFFFF", "badge_text": "#FFFFFF", "live_text": "#000000",
+        "deco": "#99FFFFFF", "sel": (255, 255, 255, 255), "unsel": (255, 255, 255, 140),
+        "title": "#FFFFFF", "day": "#CCFFFFFF", "status": "#99FFFFFF",
+        "name": "#FFFFFF", "time": "#B3FFFFFF", "hw": "#E6FFFFFF",
+        "edit_title": "#FFFFFF", "edit_sub": "#B3FFFFFF",
+        "et_text": "#FFFFFF", "et_hint": "#80FFFFFF", "et_bg": "#2EFFFFFF", "et_stroke": "#66FFFFFF",
+        "del_bg": "#2EFFFFFF", "del_text": "#FFFFFF", "ok_bg": "#FFFFFF", "ok_text": "#000000",
+    },
+]
+
+# одноцветные значки для стиля Liquid Glass
+GLASS_DECO = {
+    "Разговоры о важном": "\u275d\u275e",
+    "Музыка": "\u266a\u266b",
+    "Изобразительное искусство": "\u270e",
+    "Алгебра": "2\u00d72",
+    "Труд (технология)": "\u2692\ufe0e",
+    "Русский язык": "\u0410\u0430",
+    "Физика": "E=mc\u00b2",
+    "Практикум по геометрии": "\u25b3\u25a1",
+    "Геометрия": "\u25b3\u2220",
+    "История": "\u265c\ufe0e",
+    "Английский язык": "ABC",
+    "Основы смыслового чтения": "\u00b6",
+    "Литература": "\u2712\ufe0e",
+    "География": "\u2316",
+    "Вероятность и статистика": "\u2684\ufe0e\u2211",
+    "Физическая культура": "\u25ce",
+    "Биология": "\u273f",
+    "Мои горизонты": "\u2726",
+    "Английский язык / Информатика": "ABC </>",
+    "Химия": "\u2697\ufe0e",
+    "ОБЗиР": "\u271a",
+    "Информатика": "</>",
+}
+
+
+def pal():
+    try:
+        theme = 1 if int(_PLUGIN[0].get_setting("theme", 0) or 0) == 1 else 0
+    except Exception:
+        theme = 0
+    try:
+        style = int(_PLUGIN[0].get_setting("style", 0) or 0)
+    except Exception:
+        style = 0
+    p = dict(PALETTES[theme])
+    p["glass"] = False
+    if style == 1:
+        p.update(GLASS_PALETTES[theme])
+        p["glass"] = True
+    return p
+
+
+def lens_drawable(P, radius):
+    Drawable = jclass("android.graphics.drawable.Drawable")
+    # диагональный градиент: светлее сверху слева, прозрачнее снизу справа
+    body = glass(P["lens_top"], P["lens_bot"], radius, P["lens_stroke"], 0.9, "TL_BR")
+    sheen = glass(P["lens_spec"], "#00FFFFFF", radius - 4)
+    ld = jclass("android.graphics.drawable.LayerDrawable")(jarray(Drawable)([body, sheen]))
+    ld.setLayerInset(1, dp(4), dp(2), dp(4), dp(21))
+    return ld
+
+
+def glass(top, bottom, radius, stroke=None, stroke_w=1.0, orient="TOP_BOTTOM"):
+    GD = jclass("android.graphics.drawable.GradientDrawable")
+    g = GD()
+    g.setOrientation(getattr(jclass("android.graphics.drawable.GradientDrawable$Orientation"), orient))
+    g.setColors(jarray(jint)([color(top), color(bottom)]))
+    g.setCornerRadius(float(dp(radius)))
+    if stroke:
+        g.setStroke(max(1, int(dp(stroke_w))), color(stroke))
+    return g
+
+
+def lighten(h, f):
+    r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+    r, g, b = int(r + (255 - r) * f), int(g + (255 - g) * f), int(b + (255 - b) * f)
+    return "#%02X%02X%02X" % (r, g, b)
+
+
+def argb(t):
+    return jclass("android.graphics.Color").argb(int(t[3]), int(t[0]), int(t[1]), int(t[2]))
+
+
+def mix(a, b, f):
+    return tuple(a[i] + (b[i] - a[i]) * f for i in range(4))
+
+
+def fade_colors(old_tv, new_tv):
+    P = pal()
+    OA = jclass("android.animation.ObjectAnimator")
+    for tv, a, b in ((new_tv, P["unsel"], P["sel"]), (old_tv, P["sel"], P["unsel"])):
+        an = OA.ofArgb(tv, "textColor", argb(a), argb(b))
+        an.setDuration(320)
+        an.start()
+
+
+def make_swipe(on_next, on_prev, consume, on_drag=None, on_snap=None):
+    base = dynamic_proxy(jclass("android.view.View$OnTouchListener"))
+
+    class Touch(base):
+        def onTouch(self, v, e):
+            block = False
+            try:
+                a = e.getAction() & 255
+                if a == 2 and G["axis"] == "v":
+                    return bool(consume)
+                if a == 0:
+                    G["x"] = e.getRawX()
+                    G["y"] = e.getRawY()
+                    G["moved"] = False
+                    G["axis"] = None
+                elif a == 2:
+                    dx = e.getRawX() - G["x"]
+                    dy = e.getRawY() - G["y"]
+                    if abs(dx) > dp(10) or abs(dy) > dp(10):
+                        G["moved"] = True
+                    # ось выбирается один раз за жест и дальше не меняется
+                    if G["axis"] is None and (abs(dx) > dp(12) or abs(dy) > dp(12)):
+                        G["axis"] = "h" if abs(dx) > abs(dy) else "v"
+                    if G["axis"] == "h":
+                        block = True  # не даём списку прокручиваться вниз-вверх
+                        try:
+                            p = v.getParent()
+                            if p is not None:
+                                p.requestDisallowInterceptTouchEvent(True)
+                        except Exception:
+                            pass
+                        if on_drag:
+                            on_drag(dx)
+                elif a == 1:
+                    dx = e.getRawX() - G["x"]
+                    if G["axis"] == "h":
+                        if abs(dx) > dp(56):
+                            if dx < 0:
+                                on_next()
+                            else:
+                                on_prev()
+                        elif on_snap:
+                            on_snap()
+                elif a == 3:
+                    if G["axis"] == "h" and on_snap:
+                        on_snap()
+            except Exception:
+                log("[schedule_7d] swipe error: " + traceback.format_exc())
+            return bool(consume) or block
+
+    return Touch()
+
+
+def make_dialog(ctx, soft_input=False):
+    dialog = jclass("android.app.Dialog")(ctx)
+    dialog.requestWindowFeature(1)
+    dialog.setCanceledOnTouchOutside(True)
+    return dialog
+
+
+def blur_on():
+    try:
+        return bool(_PLUGIN[0].get_setting("blur", True))
+    except Exception:
+        return True
+
+
+def style_window(dialog):
+    w = dialog.getWindow()
+    P = pal()
+    if P["glass"]:
+        w.setBackgroundDrawable(glass(P["win_top"], P["win_bot"], 28, P["win_stroke"], 0.9))
+        try:
+            if blur_on():
+                w.addFlags(4)
+                at = w.getAttributes()
+                at.setBlurBehindRadius(jint(20))
+                w.setAttributes(at)
+                w.setDimAmount(0.12)
+            else:
+                w.setDimAmount(0.3)
+        except Exception:
+            pass
+    else:
+        w.setBackgroundDrawable(rounded(P["window_bg"], 28, P["window_stroke"]))
+    return w
+
+
+def fit_width(ctx, w):
+    try:
+        screen = ctx.getResources().getDisplayMetrics().widthPixels
+        w.setLayout(min(screen - dp(32), dp(420)), WRAP)
+    except Exception:
+        pass
+
+
+# ---------- плашка для Pill Stack ----------
+PILL_ID = 770007
+PILL_TAG = jint(0x37444C31)
+_pill = {"plugin": None, "creating": False, "ticking": False, "added": False}
+_pill_views = weakref.WeakSet()
+_pill_refs = []
+
+
+def signed(c):
+    return c - (1 << 32) if c >= (1 << 31) else c
+
+
+def short(text, n=14):
+    return text if len(text) <= n else text[: n - 1] + "\u2026"
+
+
+SHORT = {
+    "Разговоры о важном": "Разговоры",
+    "Изобразительное искусство": "ИЗО",
+    "Русский язык": "Русский",
+    "Труд (технология)": "Труд",
+    "Практикум по геометрии": "Практикум",
+    "Английский язык": "Англ. язык",
+    "Основы смыслового чтения": "ОСЧ",
+    "Вероятность и статистика": "Вер. и стат.",
+    "Физическая культура": "Физкультура",
+    "Мои горизонты": "Горизонты",
+    "Английский язык / Информатика": "Англ / Информ",
+}
+
+
+def lesson_now():
+    apply_class()
+    now = datetime.now()
+    if now.weekday() > 4:
+        return None
+    nm = now.hour * 60 + now.minute
+    for n, subject in enumerate(DAYS[now.weekday()][1], start=1):
+        s, e = TIMES[n]
+        if to_min(s) <= nm < to_min(e):
+            return n, subject, to_min(e) - nm
+    return None
+
+
+def pill_text():
+    cur = lesson_now()
+    if cur:
+        n, subject, left = cur
+        return "%s \u00b7 %d \u043c\u0438\u043d" % (SHORT.get(subject, short(subject, 12)), left)
+    return current_class()
+
+
+def pill_wanted():
+    p = _pill["plugin"]
+    if p is not None:
+        try:
+            if bool(p.get_setting("pill_always", False)):
+                return True
+        except Exception:
+            pass
+    return lesson_now() is not None
+
+
+def sync_pill(force_remove=False):
+    Config = find_class("com.exteragram.messenger.pillstack.core.PillStackConfig")
+    if not Config:
+        return
+    active = Config.activePills
+    idx = -1
+    for i in range(active.size()):
+        if int(active.get(i)) == PILL_ID:
+            idx = i
+            break
+    want = pill_wanted() and not force_remove
+    if want and idx < 0:
+        active.add(0, jint(PILL_ID))
+        Config.notifySettingsChanged()
+    elif (not want) and idx >= 0:
+        active.remove(jint(idx))
+        Config.notifySettingsChanged()
+
+
+def icon_res():
+    try:
+        ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+        res = ctx.getResources()
+        pkg = ctx.getPackageName()
+        for name in ("msg_calendar2", "msg_info"):
+            r = int(res.getIdentifier(name, "drawable", pkg))
+            if r:
+                return r
+    except Exception:
+        pass
+    return 0
+
+
+def is_mine(pill):
+    try:
+        t = pill.getTag(PILL_TAG)
+        return t is not None and int(t) == PILL_ID
+    except Exception:
+        return False
+
+
+def fill_pill(pill):
+    try:
+        tv = get_private_field(pill, "textView")
+        if tv:
+            tv.setText(pill_text())
+        iv = get_private_field(pill, "iconView")
+        if iv:
+            r = icon_res()
+            if r:
+                iv.setImageResource(jint(r))
+            iv.setVisibility(0)
+            try:
+                from android.graphics import PorterDuff
+                from org.telegram.ui.ActionBar import Theme
+                if not Theme.isCurrentThemeMonet():
+                    iv.setColorFilter(jint(-1), PorterDuff.Mode.SRC_IN)
+            except Exception:
+                pass
+    except Exception:
+        log("[schedule_7d] pill fill error: " + traceback.format_exc())
+
+
+def refresh_pills():
+    for p in list(_pill_views):
+        fill_pill(p)
+
+
+class Schedule7DPlugin(BasePlugin):
+    def on_plugin_load(self):
+        _PLUGIN[0] = self
+        apply_class()
+        self._hooks = []
+        try:
+            self._setup_pill()
+        except Exception:
+            log("[schedule_7d] pill setup error: " + traceback.format_exc())
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.DRAWER_MENU,
+                text="Расписание",
+                on_click=self.open_today,
+                icon="msg_info",
+            )
+        )
+
+    def on_plugin_unload(self):
+        _pill["ticking"] = False
+        try:
+            run_on_ui_thread(lambda: sync_pill(True))
+        except Exception:
+            pass
+        for h in list(getattr(self, "_hooks", [])):
+            try:
+                self.unhook_method(h)
+            except Exception:
+                pass
+        self._hooks = []
+        try:
+            reg = find_class("com.exteragram.messenger.pillstack.core.PillRegistry")
+            if reg:
+                reg.unregister(jint(PILL_ID))
+        except Exception:
+            pass
+        _pill_views.clear()
+        _pill_refs.clear()
+        _pill["plugin"] = None
+
+    # ---------- плашка в Pill Stack ----------
+    def _setup_pill(self):
+        Registry = find_class("com.exteragram.messenger.pillstack.core.PillRegistry")
+        Info = find_class("com.exteragram.messenger.pillstack.core.PillRegistry$PillInfo")
+        Creator = find_class("com.exteragram.messenger.pillstack.core.PillRegistry$PillCreator")
+        Weather = find_class("com.exteragram.messenger.pillstack.ui.pills.weather.WeatherPill")
+        if not all((Registry, Info, Creator, Weather)):
+            log("[schedule_7d] Pill Stack не найден, плашка не добавлена")
+            return
+        _pill["plugin"] = self
+        plugin = self
+
+        class IdHook(MethodHook):
+            def before_hooked_method(self, param):
+                if _pill["creating"]:
+                    param.thisObject.setTag(PILL_TAG, jint(PILL_ID))
+                if is_mine(param.thisObject):
+                    _pill_views.add(param.thisObject)
+                    param.setResult(jint(PILL_ID))
+
+        class ActHook(MethodHook):
+            def before_hooked_method(self, param):
+                if not is_mine(param.thisObject):
+                    return
+                _pill_views.add(param.thisObject)
+                m = param.method.getName()
+                if m == "onPillClicked":
+                    plugin.open_today(None)
+                    param.setResult(None)
+                elif m == "onPillLongClicked":
+                    param.setResult(True)
+                elif m in ("onUpdateData", "setData"):
+                    fill_pill(param.thisObject)
+                    param.setResult(None)
+
+        for name, hook in (
+            ("getPillId", IdHook()),
+            ("onPillClicked", ActHook()),
+            ("onPillLongClicked", ActHook()),
+            ("onUpdateData", ActHook()),
+            ("setData", ActHook()),
+        ):
+            res = self.hook_all_methods(Weather, name, hook)
+            if res:
+                self._hooks.extend([h for h in res if h is not None])
+
+        class MakePill(dynamic_proxy(Creator)):
+            def create(self, context, resources_provider):
+                try:
+                    _pill["creating"] = True
+                    pill = Weather(context, resources_provider)
+                    pill.setTag(PILL_TAG, jint(PILL_ID))
+                    _pill_views.add(pill)
+                    fill_pill(pill)
+                    return pill
+                except Exception:
+                    log("[schedule_7d] pill create error: " + traceback.format_exc())
+                    return None
+                finally:
+                    _pill["creating"] = False
+
+        creator = MakePill()
+        info = Info(
+            jint(PILL_ID), "Расписание", jint(icon_res()),
+            jint(signed(0xFF3A3A3C)), jint(signed(0xFF8E8E93)), creator,
+        )
+        _pill_refs[:] = [creator, info]
+        Registry.register(info)
+        run_on_ui_thread(sync_pill)
+        self._start_ticker()
+
+    def _start_ticker(self):
+        if _pill["ticking"]:
+            return
+        _pill["ticking"] = True
+        Handler = jclass("android.os.Handler")
+        Looper = jclass("android.os.Looper")
+        handler = Handler(Looper.getMainLooper())
+        Runnable = jclass("java.lang.Runnable")
+
+        class Tick(dynamic_proxy(Runnable)):
+            def run(self):
+                if not _pill["ticking"]:
+                    return
+                try:
+                    sync_pill()
+                    refresh_pills()
+                except Exception:
+                    log("[schedule_7d] tick error: " + traceback.format_exc())
+                handler.postDelayed(self, 30000)
+
+        tick = Tick()
+        _pill_refs.append(tick)
+        handler.postDelayed(tick, 30000)
+
+    # ---------- настройки: дз (дублирует правку нажатием) ----------
+    def create_settings(self) -> List[Any]:
+        apply_class()
+        items: List[Any] = [
+            Header(text="Класс"),
+            Selector(
+                key="class",
+                text="Расписание",
+                default=0,
+                items=["7Д", "8Д"],
+                icon="msg_groups",
+            ),
+            Header(text="Оформление"),
+            Selector(
+                key="style",
+                text="Стиль",
+                default=0,
+                items=["Классический", "Liquid Glass"],
+                icon="msg_theme",
+            ),
+            Switch(
+                key="blur",
+                text="Размытие под окном",
+                default=True,
+                subtext="Если анимации тормозят, выключи",
+                icon="msg_info",
+            ),
+            Selector(
+                key="theme",
+                text="Тема",
+                default=0,
+                items=["Светлая", "Тёмная"],
+                icon="msg_theme",
+            ),
+            Header(text="Плашка в Pill Stack"),
+            Switch(
+                key="pill_always",
+                text="Показывать плашку всегда",
+                default=False,
+                subtext="Обычно она видна только во время урока. Включи, чтобы проверить.",
+                icon="msg_info",
+            ),
+            Header(text="Домашнее задание"),
+            Text(
+                text="Дз можно писать и тут, и нажатием на урок в окошке расписания",
+                subtext="Чтобы убрать запись, очисти поле.",
+                icon="msg_info",
+            ),
+        ]
+        for d, (name, lessons) in enumerate(DAYS):
+            items.append(Header(text=name))
+            for i, subject in enumerate(lessons):
+                items.append(
+                    Input(
+                        key=hwkey(d, i + 1),
+                        text="%d. %s" % (disp_num(d, i + 1), subject),
+                        default="",
+                        subtext="Дз",
+                        icon="msg_edit",
+                    )
+                )
+        return items
+
+    # ---------- логика ----------
+    def today_index(self):
+        wd = datetime.now().weekday()
+        return wd if wd <= 4 else 0
+
+    def status_line(self, idx):
+        now = datetime.now()
+        if now.weekday() > 4:
+            return ""
+        if now.weekday() != idx:
+            return ""
+        nm = now.hour * 60 + now.minute
+        lessons = DAYS[idx][1]
+        for n, subject in enumerate(lessons, start=1):
+            s, e = TIMES[n]
+            if to_min(s) <= nm < to_min(e):
+                return "Сейчас идёт урок %d, осталось %d мин" % (disp_num(idx, n), to_min(e) - nm)
+        for n, subject in enumerate(lessons, start=1):
+            s, _ = TIMES[n]
+            if to_min(s) > nm:
+                return "Следующий урок %d через %d мин" % (disp_num(idx, n), to_min(s) - nm)
+        return ""
+
+    def open_today(self, context):
+        idx = self.today_index()
+        run_on_ui_thread(lambda: self.open_dialog(idx))
+
+    # ---------- главное окно ----------
+    def open_dialog(self, idx):
+        try:
+            self._open_dialog(idx)
+        except Exception as e:
+            log("[schedule_7d] open error: " + traceback.format_exc())
+            msg = str(e)
+            run_on_ui_thread(lambda: BulletinHelper.show_error(msg))
+
+    def _open_dialog(self, idx):
+        apply_class()
+        fragment = get_last_fragment()
+        ctx = fragment.getParentActivity() if fragment else None
+        if not ctx:
+            return
+
+        state = {"idx": idx, "busy": False, "shown": None, "pw": 0, "anim": None, "cache": {}, "box": None}
+        P = pal()
+        dialog = make_dialog(ctx)
+
+        screen = ctx.getResources().getDisplayMetrics().widthPixels
+        est_inner = min(screen - dp(32), dp(420)) - dp(36)
+
+        root = box(ctx)
+        root.setPadding(dp(18), dp(18), dp(18), dp(14))
+
+        title = label(ctx, current_class(), 44, P["title"], False)
+        tf = script_font(ctx)
+        if tf is not None:
+            title.setTypeface(tf)
+        root.addView(title, lp(WRAP, WRAP))
+        day_tv = label(ctx, "", 15, P["day"])
+        root.addView(day_tv, lp(WRAP, WRAP))
+        status_tv = label(ctx, "", 13, P["status"])
+        root.addView(status_tv, lp(MATCH, WRAP, margins=(0, 4, 0, 0)))
+
+        FLP = jclass("android.widget.FrameLayout$LayoutParams")
+        tabs_frame = jclass("android.widget.FrameLayout")(ctx)
+        tabs_frame.setClipChildren(False)
+        tabs_frame.setClipToPadding(False)
+        root.setClipToPadding(False)
+        pill = jclass("android.view.View")(ctx)
+        if P["glass"]:
+            tabs_frame.setBackground(glass(P["track_top"], P["track_bot"], 18, P["track_stroke"]))
+            tabs_frame.setPadding(dp(3), dp(3), dp(3), dp(3))
+            pill.setBackground(lens_drawable(P, 15))
+        else:
+            pill.setBackground(rounded(P["pill"], 14))
+        tabs_frame.addView(pill, FLP(dp(40), dp(36)))
+
+        tabs = box(ctx, vertical=False)
+        tab_views = []
+        for k, nm in enumerate(TAB_NAMES):
+            tv = label(ctx, nm, 14, "#6B6B70", True)
+            tv.setGravity(17)
+            tv.setOnClickListener(on_click(lambda k=k: go(k, 1 if k > state["idx"] else -1)))
+            tabs.addView(tv, lp(0, dp(36), weight=1.0, margins=(2, 0, 2, 0)))
+            tab_views.append(tv)
+        tabs_frame.addView(tabs, FLP(MATCH, dp(36)))
+        root.addView(tabs_frame, lp(MATCH, dp(42) if P["glass"] else dp(36), margins=(0, 14, 0, 10)))
+
+        scroll = jclass("android.widget.ScrollView")(ctx)
+        scroll.setClipChildren(True)
+        scroll.setClipToPadding(True)
+        screen_h = ctx.getResources().getDisplayMetrics().heightPixels
+        scroll_h = min(dp(434), int(screen_h * 0.5))
+        root.addView(scroll, lp(MATCH, scroll_h))
+
+        def go_next():
+            go((state["idx"] + 1) % len(DAYS), 1, True)
+
+        def go_prev():
+            go((state["idx"] - 1) % len(DAYS), -1, True)
+
+        def on_drag(dx):
+            bx = state["box"]
+            if bx is None or state["busy"]:
+                return
+            bx.setTranslationX(float(dx * 0.55))
+            bx.setAlpha(float(max(0.35, 1.0 - abs(dx) / (dp(420) * 1.0))))
+
+        def on_snap():
+            bx = state["box"]
+            if bx is None or state["busy"]:
+                return
+            bx.animate().translationX(0.0).alpha(1.0).setDuration(220).setInterpolator(decel()).start()
+
+        swipe_pass = make_swipe(go_next, go_prev, False, on_drag, on_snap)
+        swipe_root = make_swipe(go_next, go_prev, True, on_drag, on_snap)
+        root.setOnTouchListener(swipe_root)
+        scroll.setOnTouchListener(swipe_pass)
+
+        def place_pill(k, animate):
+            tw = tabs.getWidth()
+            if tw <= 0:
+                tw = est_inner
+            tabw = tw / 5.0
+            pw = int(tabw - dp(4))
+            if pw != state["pw"]:
+                pill.setLayoutParams(FLP(pw, dp(36)))
+                state["pw"] = pw
+            x = float(k * tabw + dp(2))
+            if animate and P["glass"]:
+                # вся анимация линзы считается на стороне Android, без вызовов Python на каждый кадр
+                old = state.get("anim")
+                if old is not None:
+                    try:
+                        old.cancel()
+                    except Exception:
+                        pass
+                PVH = jclass("android.animation.PropertyValuesHolder")
+                KF = jclass("android.animation.Keyframe")
+                tx = PVH.ofFloat("translationX", float(pill.getTranslationX()), x)
+                sx = PVH.ofKeyframe("scaleX", KF.ofFloat(0.0, float(pill.getScaleX())), KF.ofFloat(0.45, 1.07), KF.ofFloat(1.0, 1.0))
+                sy = PVH.ofKeyframe("scaleY", KF.ofFloat(0.0, float(pill.getScaleY())), KF.ofFloat(0.45, 1.035), KF.ofFloat(1.0, 1.0))
+                an = jclass("android.animation.ObjectAnimator").ofPropertyValuesHolder(pill, tx, sx, sy)
+                an.setDuration(420)
+                an.setInterpolator(decel())
+                an.start()
+                state["anim"] = an
+            elif animate:
+                pill.animate().translationX(x).setDuration(380).setInterpolator(decel()).start()
+            else:
+                pill.setTranslationX(x)
+
+        def update_header(animate):
+            i = state["idx"]
+            old = state["shown"]
+            day_tv.setText(DAYS[i][0])
+            status = self.status_line(i)
+            status_tv.setText(status if status else " ")
+            for k, tv in enumerate(tab_views):
+                sc = 1.05 if k == i else 1.0
+                tv.animate().scaleX(sc).scaleY(sc).setDuration(280).setInterpolator(decel()).start()
+            if animate and old is not None and old != i:
+                place_pill(i, True)
+                fade_colors(tab_views[old], tab_views[i])
+                for tv in (day_tv, status_tv):
+                    tv.setAlpha(0.0)
+                    tv.setTranslationY(float(dp(6)))
+                    tv.animate().alpha(1.0).translationY(0.0).setDuration(320).setInterpolator(decel()).start()
+            else:
+                place_pill(i, False)
+                for k, tv in enumerate(tab_views):
+                    tv.setTextColor(argb(P["sel"] if k == i else P["unsel"]))
+            state["shown"] = i
+
+        # ---------- список уроков: каждый день собирается один раз и кэшируется ----------
+        def sig_for(i):
+            Q = pal()
+            now = datetime.now()
+            nm = now.hour * 60 + now.minute
+            cnt = len(DAYS[i][1])
+            live = 0
+            if now.weekday() == i:
+                for n in range(1, cnt + 1):
+                    s0, e0 = TIMES[n]
+                    if to_min(s0) <= nm < to_min(e0):
+                        live = n
+                        break
+            hws = tuple(self.get_setting(hwkey(i, n), "") for n in range(1, cnt + 1))
+            return (current_class(), Q["dark"], Q["glass"], live, hws)
+
+        def make_box(i, live_n, hws):
+            Q = pal()
+            bx = box(ctx)
+            for n, subject in enumerate(DAYS[i][1], start=1):
+                s0, e0 = TIMES[n]
+                live = n == live_n
+                hw = hws[n - 1]
+
+                bg, accent, deco_text = THEMES.get(subject, DEFAULT_THEME)
+                if Q["dark"]:
+                    accent = lighten(accent, 0.35)
+                    card, live_card = "#26" + accent[1:], "#40" + accent[1:]
+                else:
+                    card, live_card = bg, bg
+
+                row = box(ctx, vertical=False)
+                row.setGravity(16)
+                row.setPadding(dp(10), dp(10), dp(12), dp(10))
+                if Q["glass"]:
+                    deco_text = GLASS_DECO.get(subject, "")
+                    accent = Q["deco"]
+                    if live:
+                        row.setBackground(glass(Q["live_top"], Q["live_bot"], 16, Q["live_stroke"], 1.0))
+                    else:
+                        row.setBackground(glass(Q["card_top"], Q["card_bot"], 16, Q["card_stroke"], 0.8))
+                else:
+                    row.setBackground(rounded(live_card if live else card, 16, accent if live else None))
+
+                badge = label(ctx, str(disp_num(i, n)), 15, Q["live_text"] if live else Q["badge_text"], True)
+                badge.setGravity(17)
+                badge.setBackground(rounded((Q["live_badge_bg"] if Q["glass"] else accent) if live else Q["badge_bg"], 12))
+                row.addView(badge, lp(dp(36), dp(36)))
+
+                mid = box(ctx)
+                mid.addView(label(ctx, subject, 16, Q["name"], True), lp(MATCH, WRAP))
+                mid.addView(label(ctx, "%s \u2013 %s" % (s0, e0), 12.5, Q["time"]), lp(MATCH, WRAP, margins=(0, 1, 0, 0)))
+                if hw:
+                    mid.addView(label(ctx, hw, 13, Q["hw"]), lp(MATCH, WRAP, margins=(0, 3, 0, 0)))
+                row.addView(mid, lp(0, WRAP, weight=1.0, margins=(12, 0, 8, 0)))
+
+                if deco_text:
+                    deco = label(ctx, deco_text, 26 if len(deco_text) <= 3 else 19, accent, True)
+                    deco.setGravity(17)
+                    deco.setRotation(-8.0)
+                    row.addView(deco, lp(WRAP, WRAP, margins=(0, 0, 2, 0)))
+
+                def open_edit(n=n, subject=subject, day=i):
+                    # если палец двигался (свайп или прокрутка), это не нажатие
+                    if G["moved"] or state["busy"]:
+                        return
+                    self.edit_hw(ctx, day, n, subject, lambda: refresh(day))
+
+                row.setOnClickListener(on_click(open_edit))
+                row.setOnTouchListener(swipe_pass)
+                bx.addView(row, lp(MATCH, WRAP, margins=(0, 0, 0, 6)))
+            return bx
+
+        def get_box(i):
+            sig = sig_for(i)
+            c = state["cache"].get(i)
+            if c is not None and c[0] == sig:
+                return c[1]
+            bx = make_box(i, sig[3], sig[4])
+            state["cache"][i] = (sig, bx)
+            return bx
+
+        def show_day(i, dx=0, dy=14, animate=True, whole=False):
+            bx = get_box(i)
+            p = bx.getParent()
+            if p is not None:
+                p.removeView(bx)
+            scroll.removeAllViews()
+            scroll.addView(bx)
+            scroll.scrollTo(0, 0)
+            state["box"] = bx
+            if whole:
+                # свайп: день целиком быстро выезжает с нужной стороны
+                for k in range(int(bx.getChildCount())):
+                    r = bx.getChildAt(k)
+                    r.setAlpha(1.0)
+                    r.setTranslationX(0.0)
+                    r.setTranslationY(0.0)
+                bx.setAlpha(0.0)
+                bx.setTranslationX(float(dx))
+                bx.animate().alpha(1.0).translationX(0.0).setDuration(230).setInterpolator(decel()).withLayer().start()
+                return
+            bx.setAlpha(1.0)
+            bx.setTranslationX(0.0)
+            if animate:
+                for k in range(int(bx.getChildCount())):
+                    appear(bx.getChildAt(k), k, dx, dy)
+
+        def refresh(day):
+            state["cache"].pop(day, None)
+            if state["idx"] == day:
+                show_day(day, 0, 0, False)
+
+        def go(k, direction, swipe=False):
+            if state["busy"] or k == state["idx"]:
+                if swipe:
+                    on_snap()
+                return
+            state["busy"] = True
+            state["idx"] = k
+            update_header(True)
+            shift = direction * dp(70 if swipe else 26)
+
+            def after_out():
+                show_day(k, shift, 0, True, swipe)
+                state["busy"] = False
+
+            state["box"].animate().alpha(0.0).translationX(float(-shift)).setDuration(110 if swipe else 170).setInterpolator(decel()).withLayer().withEndAction(runnable(after_out)).start()
+
+        update_header(False)
+        show_day(idx, 0, 14, True)
+        dialog.setContentView(root)
+        w = style_window(dialog)
+        dialog.show()
+        fit_width(ctx, w)
+        pop_in(root)
+        root.post(runnable(lambda: place_pill(state["idx"], False)))
+        try:
+            if blur_on():
+                w.setBackgroundBlurRadius(50 if P["glass"] else 30)
+        except Exception:
+            pass
+
+        # остальные дни собираем заранее, по одному, пока окно открыто и ничего не анимируется
+        handler = jclass("android.os.Handler")(jclass("android.os.Looper").getMainLooper())
+        count = len(DAYS)
+        order = [(idx + 1) % count, (idx - 1) % count, (idx + 2) % count, (idx - 2) % count]
+
+        def prebuild():
+            if not order or not dialog.isShowing():
+                return
+            d = order.pop(0)
+            try:
+                get_box(d)
+            except Exception:
+                log("[schedule_7d] prebuild error: " + traceback.format_exc())
+            handler.postDelayed(runnable(prebuild), 90)
+
+        handler.postDelayed(runnable(prebuild), 500)
+
+    # ---------- окошко для дз ----------
+    def edit_hw(self, ctx, d, n, subject, on_done):
+        key = hwkey(d, n)
+        P = pal()
+        dlg = make_dialog(ctx)
+
+        root = box(ctx)
+        root.setPadding(dp(18), dp(18), dp(18), dp(14))
+        root.addView(label(ctx, "%d. %s" % (disp_num(d, n), subject), 18, P["edit_title"], True), lp(MATCH, WRAP))
+        root.addView(label(ctx, DAYS[d][0] + ", домашнее задание", 13, P["edit_sub"]), lp(MATCH, WRAP, margins=(0, 2, 0, 12)))
+
+        et = jclass("android.widget.EditText")(ctx)
+        et.setText(self.get_setting(key, ""))
+        et.setHint("Что задали?")
+        et.setTextColor(color(P["et_text"]))
+        et.setHintTextColor(color(P["et_hint"]))
+        et.setTextSize(1, 16.0)
+        et.setMinLines(3)
+        et.setGravity(48)
+        et.setPadding(dp(12), dp(10), dp(12), dp(10))
+        et.setBackground(rounded(P["et_bg"], 14, P["et_stroke"]))
+        root.addView(et, lp(MATCH, WRAP))
+
+        btns = box(ctx, vertical=False)
+
+        def save(value):
+            self.set_setting(key, value)
+            dlg.dismiss()
+            on_done()
+
+        del_tv = label(ctx, "Удалить", 15, P["del_text"], True)
+        del_tv.setGravity(17)
+        del_tv.setBackground(rounded(P["del_bg"], 14))
+        del_tv.setOnClickListener(on_click(lambda: save("")))
+        btns.addView(del_tv, lp(0, dp(46), weight=1.0, margins=(0, 0, 6, 0)))
+
+        ok_tv = label(ctx, "Готово", 15, P["ok_text"], True)
+        ok_tv.setGravity(17)
+        ok_tv.setBackground(rounded(P["ok_bg"], 14))
+        ok_tv.setOnClickListener(on_click(lambda: save(str(et.getText()).strip())))
+        btns.addView(ok_tv, lp(0, dp(46), weight=1.0, margins=(6, 0, 0, 0)))
+        root.addView(btns, lp(MATCH, WRAP, margins=(0, 12, 0, 0)))
+
+        dlg.setContentView(root)
+        w = style_window(dlg)
+        try:
+            w.setSoftInputMode(16)
+        except Exception:
+            pass
+        dlg.show()
+        fit_width(ctx, w)
+        pop_in(root)
